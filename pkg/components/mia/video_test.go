@@ -334,7 +334,7 @@ func TestEmulatedMiaFixedIndexesDoNotOverlapVideoOAM(t *testing.T) {
 	}
 	claim("audio",
 		miaAudioIndexAll, miaAudioIndexVoice0, miaAudioIndexVoice1, miaAudioIndexVoice2,
-		miaAudioIndexVoice3, miaAudioIndexHeader,
+		miaAudioIndexVoice3, miaAudioIndexHeader, miaAudioIndexFilter,
 		miaAudioIndexSeqVoice0, miaAudioIndexSeqVoice1, miaAudioIndexSeqVoice2, miaAudioIndexSeqVoice3)
 	claim("sd/fs",
 		miaSDIndexControl, miaSDIndexSector, miaFSIndexPath, miaFSIndexDirEntry,

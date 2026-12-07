@@ -30,8 +30,8 @@ func TestAutomation(t *testing.T) {
 	require.Equal(t, []any{nil}, call("readMemory", 1, 0xc000, nil))
 	require.Len(t, call("video", 0, 0, nil), 68944)
 	audio := call("audio", 0, 0, nil).([]int)
-	require.Len(t, audio, 80)
-	require.Equal(t, 2, audio[0]) // audio layout version
+	require.Len(t, audio, 96)     // header, four voices, filter
+	require.Equal(t, 3, audio[0]) // audio layout version
 	require.Equal(t, 4, audio[3]) // voices
 	for _, r := range []AutomationRequest{{Version: 2, Method: "state"}, {Version: 1, Method: "step", Count: -1}, {Version: 1, Method: "readMemory", Address: 65535, Count: 2}, {Version: 1, Method: "input", Data: []int{65, 256}}, {Version: 1, Method: "missing"}} {
 		_, err := a.Execute(r)

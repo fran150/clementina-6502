@@ -11,11 +11,13 @@ import (
 
 // This file ports the Pico MIA PWM PSG audio subsystem (firmware
 // src/mia/audio/audio.{c,h}) to the emulator. The 6502-facing behavior is
-// reproduced exactly: the audio RAM block at $12000, the layout-version-2
-// voice/header register layout (16-byte voice records, header AUDIO_VOLUME
-// master and per-voice VOLUME), the $E6-$EB audio indexes, commands $60-$62, the
-// MIA_STAT_AUDIO_ACTIVE status bit, the layout-2 register set, and the 4-voice
-// oscillator/ADSR/volume/pan/mix engine.
+// reproduced exactly: the audio RAM block at $12000, the layout-version-3
+// voice/header/filter register layout (16-byte voice records with MOD_SOURCE,
+// header AUDIO_VOLUME master and per-voice VOLUME, the filter block at $12050),
+// the $E6-$F0 audio indexes, commands $60-$62, the MIA_STAT_AUDIO_ACTIVE
+// status bit, and the 4-voice oscillator (with combinable waveforms, hard
+// sync and ring modulation), ADSR, volume, pan, filter and mix engine, in the
+// same integer arithmetic, so it renders the firmware's samples.
 //
 // Rates. The firmware's PWM IRQ mixes one output sample at miaAudioSampleRate
 // (48 kHz); every miaAudioSamplesPerTick-th sample is also a control tick at
@@ -52,12 +54,16 @@ const (
 	miaAudioVoiceSize      = 16
 
 	miaAudioStateOffset  = 0x12000
-	miaAudioStateSize    = 0x50
+	miaAudioStateSize    = 0x60
 	miaAudioHeaderOffset = miaAudioStateOffset
 	miaAudioHeaderSize   = 0x10
 	miaAudioVoicesOffset = miaAudioStateOffset + miaAudioHeaderSize
+	miaAudioFilterOffset = miaAudioVoicesOffset + miaAudioVoiceCount*miaAudioVoiceSize
+	miaAudioFilterSize   = 0x10
 
-	miaAudioVersion = 2
+	// Version 3 added the filter block, MOD_SOURCE and the SYNC and RING
+	// control bits, and made WAVEFORM a set of waveform bits.
+	miaAudioVersion = 3
 
 	miaAudioHeaderVersion  = 0x00
 	miaAudioHeaderVolume   = 0x01
@@ -80,6 +86,9 @@ const (
 	miaAudioVoicePan            = 0x06
 	miaAudioVoiceControl        = 0x07
 	miaAudioVoiceVolume         = 0x08
+	// MOD_SOURCE: the voice (bits 0-1) whose oscillator drives this voice's
+	// SYNC and RING. Reset makes it the previous voice: 0 <- 3, 1 <- 0, ...
+	miaAudioVoiceModSource = 0x0C
 
 	// Master volume is a 4-bit level in the header VOLUME byte (0 silent, 15
 	// full), mirroring SID $D418. Per-voice VOLUME is a linear 8-bit trim (255 =
@@ -88,14 +97,33 @@ const (
 	miaAudioMasterVolumeDefault uint8 = 0x0F
 	miaAudioVoiceVolumeDefault  uint8 = 0xFF
 
-	miaAudioWaveSine     uint8 = 0x00
-	miaAudioWavePulse    uint8 = 0x01
-	miaAudioWaveSaw      uint8 = 0x02
-	miaAudioWaveTriangle uint8 = 0x03
-	miaAudioWaveNoise    uint8 = 0x04
+	// WAVEFORM bits, combined as the AND of their outputs. Bits 4-7 are the
+	// SID's: pulse is high from PULSE_WIDTH on; noise is a 23-bit LFSR
+	// clocked 16 times a cycle. 0, or any reserved bit (0-2), is silence.
+	miaAudioWaveSine         uint8 = 0x08
+	miaAudioWaveTriangle     uint8 = 0x10
+	miaAudioWaveSaw          uint8 = 0x20
+	miaAudioWavePulse        uint8 = 0x40
+	miaAudioWaveNoise        uint8 = 0x80
+	miaAudioWaveformReserved uint8 = 0x07
 
 	miaAudioControlGate       uint8 = 1 << 0
 	miaAudioControlResetPhase uint8 = 1 << 1
+	// Hard sync (the phase restarts when MOD_SOURCE's top phase bit rises) and
+	// ring modulation (a triangle inverts while MOD_SOURCE's top bit is set).
+	miaAudioControlSync uint8 = 1 << 2
+	miaAudioControlRing uint8 = 1 << 3
+
+	// The filter block (offsets from miaAudioFilterOffset).
+	miaAudioFilterCutoffL            = 0x00
+	miaAudioFilterCutoffH            = 0x01
+	miaAudioFilterResonance          = 0x02
+	miaAudioFilterMode               = 0x03
+	miaAudioFilterRoute              = 0x04
+	miaAudioFilterModeLowPass  uint8 = 1 << 0
+	miaAudioFilterModeBandPass uint8 = 1 << 1
+	miaAudioFilterModeHighPass uint8 = 1 << 2
+	miaAudioFilterCutoffMax          = 20000
 
 	miaAudioIndexAll    uint8 = 0xE6
 	miaAudioIndexVoice0 uint8 = 0xE7
@@ -103,6 +131,9 @@ const (
 	miaAudioIndexVoice2 uint8 = 0xE9
 	miaAudioIndexVoice3 uint8 = 0xEA
 	miaAudioIndexHeader uint8 = 0xEB
+	// The filter block's index, after the sequencer-status ids ($EC-$EF). The
+	// ROM kernel's ids start after it.
+	miaAudioIndexFilter uint8 = 0xF0
 )
 
 // Internal engine constants, mirroring audio.c.
@@ -171,12 +202,68 @@ type miaAudioVoice struct {
 	panL       uint8
 	panR       uint8
 
-	sample int8
+	modSource uint8 // MOD_SOURCE: the voice driving SYNC and RING
+
 	adsr   miaAudioADSR
 	vol    uint32
 	phase  uint32
-	noise1 uint32
-	noise2 uint32
+	lfsr   uint32 // the noise's 23-bit shift register
+	noise8 uint8  // ... and its output byte
+}
+
+// miaAudioFilter is the filter's state, mirroring audio_filter_t: a
+// state-variable filter in its topology-preserving form on the left and right
+// sums of the routed voices. g, kg and d are Q16; the states are Q12 samples.
+type miaAudioFilter struct {
+	cutoff    uint16
+	resonance uint8
+	mode      uint8
+	route     uint8
+	g         uint32
+	kg        uint32
+	d         uint32
+	s1L, s2L  int32
+	s1R, s2R  int32
+}
+
+const (
+	miaAudioFilterShift  = 12
+	miaAudioFilterStepHz = 80
+	// Q16 sqrt(2): the damping at RESONANCE 0 (Q 0.71); each step takes 299
+	// off, down to 16437 (Q 4) at 255.
+	miaAudioFilterKMax  = 92682
+	miaAudioFilterKStep = 299
+)
+
+// miaAudioFilterG is tan(pi * fc / 48000) in Q16 for fc = 0, 80, ..., 20000 Hz,
+// the firmware's audio_filter_g.
+var miaAudioFilterG = [miaAudioFilterCutoffMax/miaAudioFilterStepHz + 1]uint32{
+	0, 343, 686, 1030, 1373, 1716, 2060, 2403, 2747, 3091,
+	3435, 3779, 4123, 4468, 4813, 5158, 5503, 5849, 6195, 6541,
+	6888, 7235, 7583, 7931, 8279, 8628, 8977, 9327, 9678, 10028,
+	10380, 10732, 11085, 11438, 11792, 12146, 12502, 12858, 13214, 13572,
+	13930, 14289, 14649, 15010, 15371, 15734, 16097, 16462, 16827, 17193,
+	17560, 17929, 18298, 18668, 19040, 19413, 19786, 20162, 20538, 20915,
+	21294, 21674, 22055, 22438, 22822, 23208, 23594, 23983, 24373, 24764,
+	25157, 25551, 25948, 26345, 26745, 27146, 27549, 27953, 28360, 28768,
+	29179, 29591, 30005, 30421, 30839, 31259, 31681, 32106, 32532, 32961,
+	33392, 33826, 34261, 34700, 35140, 35583, 36029, 36477, 36928, 37381,
+	37837, 38296, 38758, 39222, 39690, 40161, 40634, 41111, 41590, 42073,
+	42560, 43049, 43542, 44038, 44538, 45042, 45549, 46059, 46574, 47092,
+	47615, 48141, 48671, 49206, 49745, 50288, 50835, 51387, 51943, 52504,
+	53070, 53641, 54216, 54797, 55382, 55973, 56569, 57171, 57778, 58390,
+	59009, 59633, 60263, 60900, 61542, 62191, 62847, 63509, 64178, 64853,
+	65536, 66226, 66923, 67628, 68340, 69061, 69789, 70525, 71270, 72023,
+	72785, 73556, 74336, 75125, 75924, 76733, 77551, 78380, 79219, 80069,
+	80930, 81802, 82686, 83581, 84489, 85408, 86340, 87286, 88244, 89216,
+	90203, 91203, 92218, 93248, 94294, 95355, 96433, 97528, 98640, 99769,
+	100917, 102083, 103268, 104473, 105699, 106945, 108213, 109503, 110815, 112151,
+	113512, 114897, 116308, 117745, 119210, 120702, 122224, 123776, 125359, 126974,
+	128622, 130304, 132021, 133776, 135568, 137399, 139271, 141185, 143143, 145146,
+	147196, 149295, 151445, 153647, 155904, 158218, 160591, 163026, 165525, 168091,
+	170727, 173436, 176221, 179086, 182033, 185068, 188194, 191415, 194736, 198163,
+	201699, 205351, 209126, 213028, 217066, 221246, 225576, 230066, 234724, 239559,
+	244584,
 }
 
 type miaAudioQueueEntry struct {
@@ -198,6 +285,7 @@ type miaAudioState struct {
 	seqActive atomic.Bool
 
 	voices [miaAudioVoiceCount]miaAudioVoice
+	filter miaAudioFilter
 
 	// Background sequencer (TRACK/BAND/VTAKE/VGIVE). See audio_sequencer.go.
 	// seqRAM is a view of c.memory from each track base to the top of MIA RAM.
@@ -245,7 +333,7 @@ type miaAudioPlayer interface {
 // The sine table and envelope-rate tables are deterministic and shared by all
 // chips, mirroring the firmware's static tables.
 var (
-	miaAudioSineTable [256]int8
+	miaAudioSineTable [256]uint8
 
 	miaAudioLevelTable = [16]uint32{
 		0 << 16, 17 << 16, 34 << 16, 51 << 16,
@@ -271,7 +359,7 @@ var (
 
 func init() {
 	for i := 0; i < 256; i++ {
-		miaAudioSineTable[i] = int8(math.Round(math.Sin((math.Pi*2.0/256.0)*float64(i)) * 127.0))
+		miaAudioSineTable[i] = uint8(math.Round(127.5 + math.Sin((math.Pi*2.0/256.0)*float64(i))*127.5))
 	}
 }
 
@@ -307,37 +395,100 @@ func miaAudioUpdatePan(voice *miaAudioVoice, pan int8) {
 	voice.panR = uint8(64 + int(pan))
 }
 
-// nextSample advances the oscillator one step and returns its raw -127..127 sample.
-func (v *miaAudioVoice) nextSample() int8 {
-	oldPhase := v.phase
-	v.phase += v.phaseInc
-	phase := uint8(v.phase >> 24)
+// clockLFSR steps the noise's shift register (bit 22 XOR bit 17 in at
+// the bottom) and sets its output byte from bits 20, 18, 14, 11, 9, 5, 2 and 0,
+// mirroring audio_clock_lfsr.
+func (v *miaAudioVoice) clockLFSR() {
+	r := v.lfsr
+	r = ((r << 1) | (((r >> 22) ^ (r >> 17)) & 1)) & 0x7FFFFF
+	v.lfsr = r
+	v.noise8 = uint8(((r >> 13) & 0x80) | ((r >> 12) & 0x40) | ((r >> 9) & 0x20) |
+		((r >> 7) & 0x10) | ((r >> 6) & 0x08) | ((r >> 3) & 0x04) |
+		((r >> 1) & 0x02) | (r & 0x01))
+}
 
-	switch v.waveform {
-	case miaAudioWaveSine:
-		return miaAudioSineTable[phase]
-	case miaAudioWavePulse:
-		if phase < v.pulseWidth {
-			return 127
-		}
-		return -127
-	case miaAudioWaveSaw:
-		return int8(127 - int16(phase))
-	case miaAudioWaveTriangle:
-		if phase < 128 {
-			return int8(int16(phase)*2 - 128)
-		}
-		return int8(127 - (int16(phase-128) * 2))
-	case miaAudioWaveNoise:
-		if v.phase < oldPhase {
-			v.noise1 ^= v.noise2
-			v.noise2 += v.noise1
-			v.sample = int8(v.noise2 & 0xFF)
-		}
-		return v.sample
-	default:
+// nextSample returns the voice's raw sample at its current phase, mirroring
+// audio_next_sample: each selected waveform as an unsigned byte, ANDed, then
+// centred. sourcePhase is its MOD_SOURCE's, for RING.
+func (v *miaAudioVoice) nextSample(sourcePhase uint32) int8 {
+	phase := uint8(v.phase >> 24)
+	waveform := v.waveform
+
+	if waveform == 0 || waveform&miaAudioWaveformReserved != 0 {
 		return 0
 	}
+	out := uint8(0xFF)
+	if waveform&miaAudioWaveSine != 0 {
+		out &= miaAudioSineTable[phase]
+	}
+	if waveform&miaAudioWaveTriangle != 0 {
+		msb := phase
+		if v.control&miaAudioControlRing != 0 {
+			msb ^= uint8(sourcePhase >> 24)
+		}
+		if msb&0x80 != 0 {
+			out &= ^phase << 1
+		} else {
+			out &= phase << 1
+		}
+	}
+	if waveform&miaAudioWaveSaw != 0 {
+		out &= phase
+	}
+	if waveform&miaAudioWavePulse != 0 && phase < v.pulseWidth {
+		out = 0
+	}
+	if waveform&miaAudioWaveNoise != 0 {
+		out &= v.noise8
+	}
+	return int8(int16(out) - 128)
+}
+
+// update recomputes the filter's coefficients from its cutoff and resonance,
+// mirroring audio_filter_update.
+func (f *miaAudioFilter) update() {
+	cutoff := uint32(f.cutoff)
+	if cutoff > miaAudioFilterCutoffMax {
+		cutoff = miaAudioFilterCutoffMax
+	}
+	i := cutoff / miaAudioFilterStepHz
+	frac := cutoff % miaAudioFilterStepHz
+	g := miaAudioFilterG[i]
+	if frac != 0 {
+		g += (miaAudioFilterG[i+1] - g) * frac / miaAudioFilterStepHz
+	}
+	k := uint32(miaAudioFilterKMax) - uint32(miaAudioFilterKStep)*uint32(f.resonance)
+	den := uint32(65536) + uint32((uint64(k)*uint64(g))>>16) + uint32((uint64(g)*uint64(g))>>16)
+
+	f.g = g
+	f.kg = k + g
+	f.d = 0xFFFFFFFF / den
+}
+
+// run filters one sample of one channel: in is the routed voices' sum; the
+// result is the selected outputs' sum. It mirrors audio_filter_run.
+func (f *miaAudioFilter) run(s1, s2 *int32, in int32) int32 {
+	x := in * (1 << miaAudioFilterShift)
+	feedback := x - int32((int64(f.kg)*int64(*s1))>>16) - *s2
+	hp := int32((int64(feedback) * int64(f.d)) >> 16)
+	v1 := int32((int64(f.g) * int64(hp)) >> 16)
+	bp := v1 + *s1
+	*s1 = bp + v1
+	v2 := int32((int64(f.g) * int64(bp)) >> 16)
+	lp := v2 + *s2
+	*s2 = lp + v2
+
+	var out int32
+	if f.mode&miaAudioFilterModeLowPass != 0 {
+		out += lp
+	}
+	if f.mode&miaAudioFilterModeBandPass != 0 {
+		out += bp
+	}
+	if f.mode&miaAudioFilterModeHighPass != 0 {
+		out += hp
+	}
+	return out >> miaAudioFilterShift
 }
 
 // updateEnvelope advances the ADSR envelope one tick.
@@ -386,8 +537,8 @@ func (a *miaAudioState) resetVoiceState(voice int) {
 	state.pulseWidth = 128
 	state.volume = miaAudioVoiceVolumeDefault
 	state.adsr = miaADSRRelease
-	state.noise1 = 0x67452301 + uint32(voice)*0x11111111
-	state.noise2 = 0xEFCDAB89 - uint32(voice)*0x01010101
+	state.lfsr = 0x7FFFFF
+	state.modSource = uint8((voice + miaAudioVoiceCount - 1) % miaAudioVoiceCount)
 	miaAudioUpdatePan(state, 0)
 }
 
@@ -397,6 +548,26 @@ func (a *miaAudioState) resetVoiceState(voice int) {
 func (a *miaAudioState) applyRegister(loc, value uint8) {
 	if loc == miaAudioHeaderVolume {
 		a.masterVolume = value
+		return
+	}
+
+	if loc >= miaAudioFilterOffset-miaAudioStateOffset {
+		f := &a.filter
+		switch loc - (miaAudioFilterOffset - miaAudioStateOffset) {
+		case miaAudioFilterCutoffL:
+			f.cutoff = (f.cutoff & 0xFF00) | uint16(value)
+			f.update()
+		case miaAudioFilterCutoffH:
+			f.cutoff = (f.cutoff & 0x00FF) | uint16(value)<<8
+			f.update()
+		case miaAudioFilterResonance:
+			f.resonance = value
+			f.update()
+		case miaAudioFilterMode:
+			f.mode = value
+		case miaAudioFilterRoute:
+			f.route = value
+		}
 		return
 	}
 
@@ -431,7 +602,9 @@ func (a *miaAudioState) applyRegister(loc, value uint8) {
 		state.sustain = value >> 4
 		state.release = value & 0x0F
 	case miaAudioVoiceWaveform:
-		state.waveform = value & 0x0F
+		state.waveform = value
+	case miaAudioVoiceModSource:
+		state.modSource = value & (miaAudioVoiceCount - 1)
 	case miaAudioVoicePan:
 		miaAudioUpdatePan(state, int8(value))
 	case miaAudioVoiceControl:
@@ -439,6 +612,7 @@ func (a *miaAudioState) applyRegister(loc, value uint8) {
 		newGate := value&miaAudioControlGate != 0
 		if value&miaAudioControlResetPhase != 0 {
 			state.phase = 0
+			state.lfsr = 0x7FFFFF
 		}
 		if !oldGate && newGate {
 			state.adsr = miaADSRAttack
@@ -486,17 +660,56 @@ func (a *miaAudioState) renderSampleLocked() (int16, int16) {
 	}
 	a.subSample = (a.subSample + 1) % miaAudioSamplesPerTick
 
-	var sampleL, sampleR int32
+	// The oscillators step together, so SYNC and RING see their source's same
+	// sample: every phase moves on (and the noise clocks 16 times a cycle),
+	// then hard sync restarts phases, then the waveforms are read.
+	var msbRising uint32
+
+	for i := 0; i < miaAudioVoiceCount; i++ {
+		voice := &a.voices[i]
+		old := voice.phase
+		now := old + voice.phaseInc
+
+		voice.phase = now
+		msbRising |= ((now &^ old) >> 31) << i
+		if voice.waveform&miaAudioWaveNoise != 0 && (now^old)>>28 != 0 {
+			voice.clockLFSR()
+		}
+	}
+	for i := 0; i < miaAudioVoiceCount; i++ {
+		voice := &a.voices[i]
+		if voice.control&miaAudioControlSync != 0 && msbRising&(1<<voice.modSource) != 0 {
+			voice.phase = 0
+		}
+	}
+
+	var sampleL, sampleR, filterL, filterR int32
+	route := a.filter.route
 
 	for i := 0; i < miaAudioVoiceCount; i++ {
 		voice := &a.voices[i]
 
-		sample := int32(voice.nextSample())
+		sample := int32(voice.nextSample(a.voices[voice.modSource].phase))
 		sample = (sample * int32(voice.vol>>16)) >> 8
 		sample = (sample * int32(voice.volume)) >> 8
 
-		sampleL += (sample * int32(voice.panL)) >> 7
-		sampleR += (sample * int32(voice.panR)) >> 7
+		left := (sample * int32(voice.panL)) >> 7
+		right := (sample * int32(voice.panR)) >> 7
+		if route&(1<<i) != 0 {
+			filterL += left
+			filterR += right
+		} else {
+			sampleL += left
+			sampleR += right
+		}
+	}
+
+	f := &a.filter
+	if route != 0 {
+		sampleL += f.run(&f.s1L, &f.s2L, filterL)
+		sampleR += f.run(&f.s1R, &f.s2R, filterR)
+	} else {
+		f.s1L, f.s2L, f.s1R, f.s2R = 0, 0, 0, 0
 	}
 
 	masterGain := miaAudioMasterGain(a.masterVolume)
@@ -556,11 +769,13 @@ func (c *emulated_mia) audioSyncVoiceRegisters(voice int) {
 	state.decay = attackDecay & 0x0F
 	state.sustain = sustainRelease >> 4
 	state.release = sustainRelease & 0x0F
-	state.waveform = c.memory[base+miaAudioVoiceWaveform] & 0x0F
+	state.waveform = c.memory[base+miaAudioVoiceWaveform]
+	state.modSource = c.memory[base+miaAudioVoiceModSource] & (miaAudioVoiceCount - 1)
 	miaAudioUpdatePan(state, int8(c.memory[base+miaAudioVoicePan]))
 
 	if control&miaAudioControlResetPhase != 0 {
 		state.phase = 0
+		state.lfsr = 0x7FFFFF
 	}
 	if !oldGate && newGate {
 		state.adsr = miaADSRAttack
@@ -571,13 +786,19 @@ func (c *emulated_mia) audioSyncVoiceRegisters(voice int) {
 	state.control = control
 }
 
-// audioSyncFromMemory reloads the master volume and every voice from RAM. Caller
-// holds c.mu and c.audio.mu.
+// audioSyncFromMemory reloads the master volume, every voice and the filter
+// from RAM. Caller holds c.mu and c.audio.mu.
 func (c *emulated_mia) audioSyncFromMemory() {
 	c.audio.masterVolume = c.memory[miaAudioHeaderOffset+miaAudioHeaderVolume]
 	for voice := 0; voice < miaAudioVoiceCount; voice++ {
 		c.audioSyncVoiceRegisters(voice)
 	}
+	f := &c.audio.filter
+	f.cutoff = c.audioReadU16(miaAudioFilterOffset + miaAudioFilterCutoffL)
+	f.resonance = c.memory[miaAudioFilterOffset+miaAudioFilterResonance]
+	f.mode = c.memory[miaAudioFilterOffset+miaAudioFilterMode]
+	f.route = c.memory[miaAudioFilterOffset+miaAudioFilterRoute]
+	f.update()
 }
 
 /**************************************************************************************************
@@ -611,7 +832,10 @@ func (c *emulated_mia) audioResetRuntimeState() {
 		c.memory[base+miaAudioVoicePan] = 0
 		c.memory[base+miaAudioVoiceVolume] = miaAudioVoiceVolumeDefault
 		a.resetVoiceState(voice)
+		c.memory[base+miaAudioVoiceModSource] = a.voices[voice].modSource
 	}
+	a.filter = miaAudioFilter{}
+	a.filter.update()
 
 	a.qHead = 0
 	a.qTail = 0
@@ -752,8 +976,8 @@ func (c *emulated_mia) audioCore1OnWrite(offset uint32, value uint8) {
 	a.mu.Unlock()
 }
 
-// audioConfigureIndexes installs the fixed $E6-$EB audio indexes, mirroring
-// audio_configure_indexes.
+// audioConfigureIndexes installs the fixed $E6-$EB and $BF audio indexes,
+// mirroring audio_configure_indexes.
 func (c *emulated_mia) audioConfigureIndexes() {
 	c.audioConfigureIndex(miaAudioIndexAll, miaAudioStateOffset, miaAudioStateSize)
 	c.audioConfigureIndex(miaAudioIndexVoice0, miaAudioVoiceOffset(0), miaAudioVoiceSize)
@@ -761,6 +985,7 @@ func (c *emulated_mia) audioConfigureIndexes() {
 	c.audioConfigureIndex(miaAudioIndexVoice2, miaAudioVoiceOffset(2), miaAudioVoiceSize)
 	c.audioConfigureIndex(miaAudioIndexVoice3, miaAudioVoiceOffset(3), miaAudioVoiceSize)
 	c.audioConfigureIndex(miaAudioIndexHeader, miaAudioHeaderOffset, miaAudioHeaderSize)
+	c.audioConfigureIndex(miaAudioIndexFilter, miaAudioFilterOffset, miaAudioFilterSize)
 }
 
 func (c *emulated_mia) audioConfigureIndex(indexID uint8, start, length uint32) {
@@ -971,6 +1196,7 @@ type miaAudioVoiceDump struct {
 	attackDecay    uint8
 	sustainRelease uint8
 	control        uint8
+	modSource      uint8
 }
 
 // consoleAudioDetail renders the audio subsystem detail, mirroring
@@ -998,8 +1224,13 @@ func (c *emulated_mia) consoleAudioDetail() string {
 			attackDecay:    c.memory[base+miaAudioVoiceAttackDecay],
 			sustainRelease: c.memory[base+miaAudioVoiceSustainRelease],
 			control:        c.memory[base+miaAudioVoiceControl],
+			modSource:      c.memory[base+miaAudioVoiceModSource] & (miaAudioVoiceCount - 1),
 		}
 	}
+	cutoff := c.audioReadU16(miaAudioFilterOffset + miaAudioFilterCutoffL)
+	resonance := c.memory[miaAudioFilterOffset+miaAudioFilterResonance]
+	mode := c.memory[miaAudioFilterOffset+miaAudioFilterMode]
+	route := c.memory[miaAudioFilterOffset+miaAudioFilterRoute]
 	c.mu.Unlock()
 
 	var out strings.Builder
@@ -1011,9 +1242,19 @@ func (c *emulated_mia) consoleAudioDetail() string {
 	fmt.Fprintf(&out, "  output:    %s\n", audioOutputState(hostDisabled, hasPlayer, outputErr))
 	fmt.Fprintf(&out, "  block:     $%05X-$%05X\n",
 		miaAudioStateOffset, miaAudioStateOffset+miaAudioStateSize-1)
-	fmt.Fprintf(&out, "  indexes:   all:$%02X  ch0:$%02X ch1:$%02X ch2:$%02X ch3:$%02X  header:$%02X\n",
+	fmt.Fprintf(&out, "  indexes:   all:$%02X  ch0:$%02X ch1:$%02X ch2:$%02X ch3:$%02X  header:$%02X  filter:$%02X\n",
 		miaAudioIndexAll, miaAudioIndexVoice0, miaAudioIndexVoice1,
-		miaAudioIndexVoice2, miaAudioIndexVoice3, miaAudioIndexHeader)
+		miaAudioIndexVoice2, miaAudioIndexVoice3, miaAudioIndexHeader, miaAudioIndexFilter)
+	modes := ""
+	for _, m := range []struct {
+		bit  uint8
+		name string
+	}{{miaAudioFilterModeLowPass, "LP "}, {miaAudioFilterModeBandPass, "BP "}, {miaAudioFilterModeHighPass, "HP"}} {
+		if mode&m.bit != 0 {
+			modes += m.name
+		}
+	}
+	fmt.Fprintf(&out, "  filter:    cutoff:%d Hz  resonance:%d  mode:%s  route:$%X\n", cutoff, resonance, modes, route)
 	fmt.Fprintf(&out, "  pending:   %d writes\n", pending)
 
 	for v := 0; v < miaAudioVoiceCount; v++ {
@@ -1022,8 +1263,14 @@ func (c *emulated_mia) consoleAudioDetail() string {
 		if d.control&miaAudioControlGate != 0 {
 			gate = "on"
 		}
+		if d.control&miaAudioControlSync != 0 {
+			gate += " sync"
+		}
+		if d.control&miaAudioControlRing != 0 {
+			gate += " ring"
+		}
 		fmt.Fprintf(&out,
-			"  ch%d:      freq:%d.%d Hz  wave:%d  pulse:%d  vol:%d  pan:%d  AD:%X/%X  SR:%X/%X  gate:%s\n",
+			"  ch%d:      freq:%d.%d Hz  wave:$%02X  pulse:%d  vol:%d  pan:%d  AD:%X/%X  SR:%X/%X  gate:%s  mod:%d\n",
 			v,
 			d.freqQ4>>4,
 			(d.freqQ4&0x0F)*10/16,
@@ -1033,7 +1280,8 @@ func (c *emulated_mia) consoleAudioDetail() string {
 			d.pan,
 			d.attackDecay>>4, d.attackDecay&0x0F,
 			d.sustainRelease>>4, d.sustainRelease&0x0F,
-			gate)
+			gate,
+			d.modSource)
 	}
 
 	return out.String()

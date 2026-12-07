@@ -568,8 +568,8 @@ voice_bit:      .byte %0001, %0010, %0100, %1000
 .macro voice wave, attack, decay, sustain, release, pan
         .byte (attack) << 4 | (decay), (sustain) << 4 | (release), wave, <(pan)
 .endmacro
-voice0: voice 1, 0, 8, 10, 6, -30       ; WAVE 0,1 : ADSR 0,0,8,10,6 : PAN 0,-30
-voice1: voice 2, 0, 6, 10, 6, 30        ; WAVE 1,2 : ADSR 1,0,6,10,6 : PAN 1,30
+voice0: voice $40, 0, 8, 10, 6, -30     ; WAVE 0,64 : ADSR 0,0,8,10,6 : PAN 0,-30
+voice1: voice $20, 0, 6, 10, 6, 30      ; WAVE 1,32 : ADSR 1,0,6,10,6 : PAN 1,30
 
 ; 250-255: the two tracks, as the sequencer bytes TRACK compiles them to.
 ; T90 is 90 quarter notes a minute, so a quarter is 24000 * 60 / 90 sequencer

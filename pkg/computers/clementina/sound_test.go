@@ -30,7 +30,7 @@ func voiceField(voice, field uint32) uint32 { return 0x10 + voice*0x10 + field }
 func TestBasicSoundRegisterWrites(t *testing.T) {
 	computer, step := bootClementinaToPrompt(t)
 
-	typeLine(computer, step, "10 WAVE 0,2 : PULSE 0,64 : ADSR 0,1,3,10,6")
+	typeLine(computer, step, "10 WAVE 0,32 : PULSE 0,64 : ADSR 0,1,3,10,6")
 	typeLine(computer, step, "20 PAN 0,-64 : VOL 0,200")
 	typeLine(computer, step, "30 NOTE 0,48")
 	typeLine(computer, step, "40 VOL 9")
@@ -48,7 +48,7 @@ func TestBasicSoundRegisterWrites(t *testing.T) {
 	require_eq(t, 64, peekAudio(computer, voiceField(0, 2)), "v0 PULSE_WIDTH")
 	require_eq(t, 0x13, peekAudio(computer, voiceField(0, 3)), "v0 ATTACK_DECAY = (1<<4)|3")
 	require_eq(t, 0xA6, peekAudio(computer, voiceField(0, 4)), "v0 SUSTAIN_RELEASE = (10<<4)|6")
-	require_eq(t, 2, peekAudio(computer, voiceField(0, 5)), "v0 WAVEFORM = saw")
+	require_eq(t, 0x20, peekAudio(computer, voiceField(0, 5)), "v0 WAVEFORM = saw")
 	require_eq(t, 0xC0, peekAudio(computer, voiceField(0, 6)), "v0 PAN = -64 (int8 $C0)")
 	require_eq(t, 0x03, peekAudio(computer, voiceField(0, 7)), "v0 CONTROL = GATE|RESET_PHASE (NOTE)")
 	require_eq(t, 200, peekAudio(computer, voiceField(0, 8)), "v0 VOLUME")
@@ -76,10 +76,44 @@ func TestBasicSoundNoteOctaves(t *testing.T) {
 	require_eq(t, 0x83, peekAudio(computer, voiceField(2, 1)), "C7 FREQ_H")
 }
 
+// TestBasicSoundNoteAndGateKeepSyncAndRing verifies NOTE and GATE change only
+// the gate and phase bits of CONTROL: SYNC and RING stay as MPOKE set them.
+func TestBasicSoundNoteAndGateKeepSyncAndRing(t *testing.T) {
+	computer, step := bootClementinaToPrompt(t)
+
+	typeLine(computer, step, "10 MPOKE $12017,12 : NOTE 0,48 : GATE 0,0")
+	typeLine(computer, step, "20 MPOKE $12027,8 : NOTE 1,50")
+	typeLine(computer, step, "30 MPOKE $12037,4 : GATE 2,1")
+	typeLine(computer, step, "40 GOTO 40")
+	typeLine(computer, step, "RUN")
+	editorTickN(computer, step, 2_000_000)
+
+	require_eq(t, 0x0C, peekAudio(computer, voiceField(0, 7)), "v0 SYNC|RING kept, released")
+	require_eq(t, 0x0B, peekAudio(computer, voiceField(1, 7)), "v1 RING kept, GATE|RESET_PHASE")
+	require_eq(t, 0x05, peekAudio(computer, voiceField(2, 7)), "v2 SYNC kept, GATE")
+}
+
+// TestBasicSoundFilter verifies FILTER writes the filter block: cutoff,
+// resonance, mode and the voices going through it.
+func TestBasicSoundFilter(t *testing.T) {
+	computer, step := bootClementinaToPrompt(t)
+
+	typeLine(computer, step, "10 FILTER 1200,160,5,9")
+	typeLine(computer, step, "20 GOTO 20")
+	typeLine(computer, step, "RUN")
+	editorTickN(computer, step, 2_000_000)
+
+	require_eq(t, 0xB0, peekAudio(computer, 0x50), "CUTOFF_L (1200 = $04B0)")
+	require_eq(t, 0x04, peekAudio(computer, 0x51), "CUTOFF_H")
+	require_eq(t, 160, peekAudio(computer, 0x52), "RESONANCE")
+	require_eq(t, 5, peekAudio(computer, 0x53), "MODE = low + high")
+	require_eq(t, 9, peekAudio(computer, 0x54), "ROUTE = voices 0 and 3")
+}
+
 func TestBasicSoundClearResetsBlock(t *testing.T) {
 	computer, step := bootClementinaToPrompt(t)
 
-	typeLine(computer, step, "10 WAVE 0,4 : PULSE 0,10 : VOL 0,20 : VOL 3")
+	typeLine(computer, step, "10 WAVE 0,128 : PULSE 0,10 : VOL 0,20 : VOL 3")
 	typeLine(computer, step, "20 SNDCLR")
 	typeLine(computer, step, "30 GOTO 30")
 	typeLine(computer, step, "RUN")
@@ -87,7 +121,7 @@ func TestBasicSoundClearResetsBlock(t *testing.T) {
 
 	// SNDCLR ($62) restores the layout-v2 defaults.
 	require_eq(t, 0x0F, peekAudio(computer, 0x01), "master volume back to full")
-	require_eq(t, 0x01, peekAudio(computer, voiceField(0, 5)), "WAVEFORM back to pulse")
+	require_eq(t, 0x40, peekAudio(computer, voiceField(0, 5)), "WAVEFORM back to pulse")
 	require_eq(t, 128, peekAudio(computer, voiceField(0, 2)), "PULSE_WIDTH back to 128")
 	require_eq(t, 0xFF, peekAudio(computer, voiceField(0, 8)), "VOLUME back to unity")
 }
@@ -127,14 +161,20 @@ func TestBasicSoundNoteRestartsSoundingNote(t *testing.T) {
 
 func TestBasicSoundIllegalQuantityRecovers(t *testing.T) {
 	cases := []string{
-		"WAVE 0,9",        // waveform 9 > 4
-		"WAVE 4,0",        // voice 4 > 3
-		"VOL 16",          // master > 15
-		"NOTE 0,96",       // semitone 96 > 95
-		"FREQ 0,5000",     // Hz 5000 > 4095
-		"PAN 0,64",        // pan 64 > 63
-		"PAN 0,-65",       // pan -65 < -64
-		"ADSR 0,1,2,3,16", // nibble 16 > 15
+		"WAVE 0,9",            // waveform 9 sets reserved bit 0
+		"WAVE 0,4",            // waveform 4 sets reserved bit 2
+		"WAVE 4,0",            // voice 4 > 3
+		"VOL 16",              // master > 15
+		"NOTE 0,96",           // semitone 96 > 95
+		"FREQ 0,5000",         // Hz 5000 > 4095
+		"PAN 0,64",            // pan 64 > 63
+		"PAN 0,-65",           // pan -65 < -64
+		"ADSR 0,1,2,3,16",     // nibble 16 > 15
+		`TRACK 0,"W4 C"`,      // W4 sets reserved bit 2
+		"FILTER 20001,0,1,1",  // cutoff above 20000
+		"FILTER 1000,256,1,1", // resonance above 255
+		"FILTER 1000,0,8,1",   // mode above 7
+		"FILTER 1000,0,1,16",  // voices above 15
 	}
 	for _, line := range cases {
 		line := line

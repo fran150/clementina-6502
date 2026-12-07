@@ -63,6 +63,14 @@ const (
 	// start) there is no note to continue, and TIE starts one exactly like
 	// NOTE.
 	miaSeqOpTie uint8 = 0x09
+	// miaSeqOpSetMod: flags, source - the voice's SYNC and RING (flags bits
+	// 2-3, CONTROL's places), its filter routing (bit 4) and MOD_SOURCE. The
+	// gate stays as it is. Zero-duration.
+	miaSeqOpSetMod  uint8 = 0x0A
+	miaSeqModFilter uint8 = 1 << 4
+	// miaSeqOpSetFilter: cutoff_l, cutoff_h, resonance, mode - the shared
+	// filter's CUTOFF, RESONANCE and MODE. Zero-duration.
+	miaSeqOpSetFilter uint8 = 0x0B
 
 	// Live sequencer status, read through any index pointing at these bytes.
 	miaAudioVoiceSeqNoteIndexL       = 0x09
@@ -117,6 +125,10 @@ func miaSeqRecordSize(op uint8) uint8 {
 		return 2
 	case miaSeqOpJump:
 		return 4 // op + offset(3)
+	case miaSeqOpSetMod:
+		return 3 // op + flags + source
+	case miaSeqOpSetFilter:
+		return 5 // op + cutoff(2) + resonance + mode
 	default:
 		return 0
 	}
@@ -187,10 +199,12 @@ func (a *miaAudioState) seqWriteReg(voice int, field uint8, value uint8) {
 	a.applyRegister(uint8(miaAudioHeaderSize+voice*miaAudioVoiceSize)+field, value)
 }
 
+// seqGate plays the gate (restarting the phase with it), keeping SYNC and RING
+// as the program set them; it mirrors audio_seq_gate.
 func (a *miaAudioState) seqGate(voice int, on bool) {
-	var control uint8
+	control := a.voices[voice].control & (miaAudioControlSync | miaAudioControlRing)
 	if on {
-		control = miaAudioControlGate | miaAudioControlResetPhase
+		control |= miaAudioControlGate | miaAudioControlResetPhase
 	}
 	a.seqWriteReg(voice, miaAudioVoiceControl, control)
 }
@@ -244,7 +258,32 @@ func (a *miaAudioState) seqApplyConfigOp(voice int, cursor uint32, op uint8) {
 		a.seqWriteReg(voice, miaAudioVoiceVolume, buf[cursor+1])
 	case miaSeqOpSetPulse:
 		a.seqWriteReg(voice, miaAudioVoicePulseWidth, buf[cursor+1])
+	case miaSeqOpSetMod:
+		flags := buf[cursor+1]
+		route := a.filter.route
+		bit := uint8(1) << voice
+		if flags&miaSeqModFilter != 0 {
+			route |= bit
+		} else {
+			route &^= bit
+		}
+		a.seqWriteReg(voice, miaAudioVoiceModSource, buf[cursor+2]&0x03)
+		// The gate stays as it is, and without RESET_PHASE nothing restarts.
+		a.seqWriteReg(voice, miaAudioVoiceControl,
+			a.voices[voice].control&miaAudioControlGate|flags&(miaAudioControlSync|miaAudioControlRing))
+		a.seqWriteFilter(miaAudioFilterRoute, route)
+	case miaSeqOpSetFilter:
+		a.seqWriteFilter(miaAudioFilterCutoffL, buf[cursor+1])
+		a.seqWriteFilter(miaAudioFilterCutoffH, buf[cursor+2])
+		a.seqWriteFilter(miaAudioFilterResonance, buf[cursor+3])
+		a.seqWriteFilter(miaAudioFilterMode, buf[cursor+4])
 	}
+}
+
+// seqWriteFilter applies a track's write to the filter block, mirroring
+// audio_seq_write_filter.
+func (a *miaAudioState) seqWriteFilter(field uint8, value uint8) {
+	a.applyRegister(uint8(miaAudioFilterOffset-miaAudioStateOffset)+field, value)
 }
 
 // seqFinishTrack mirrors audio_seq_finish_track. It cannot call irqSetFlag
@@ -582,6 +621,9 @@ func (c *emulated_mia) audioSeqService() {
 			}
 		}
 	}
+	if running {
+		c.audioSeqMirrorFilterLocked()
+	}
 	a.seqActive.Store(running)
 	a.mu.Unlock()
 
@@ -605,6 +647,19 @@ func (c *emulated_mia) audioSeqMirrorVoiceLocked(voice int) {
 	c.memory[base+miaAudioVoicePan] = uint8(v.pan)
 	c.memory[base+miaAudioVoiceControl] = v.control
 	c.memory[base+miaAudioVoiceVolume] = v.volume
+	c.memory[base+miaAudioVoiceModSource] = v.modSource
+}
+
+// audioSeqMirrorFilterLocked copies the filter's live state back into MIA
+// RAM, which a track's SET_MOD and SET_FILTER change. Caller holds c.mu and
+// c.audio.mu.
+func (c *emulated_mia) audioSeqMirrorFilterLocked() {
+	f := &c.audio.filter
+	c.memory[miaAudioFilterOffset+miaAudioFilterCutoffL] = uint8(f.cutoff)
+	c.memory[miaAudioFilterOffset+miaAudioFilterCutoffH] = uint8(f.cutoff >> 8)
+	c.memory[miaAudioFilterOffset+miaAudioFilterResonance] = f.resonance
+	c.memory[miaAudioFilterOffset+miaAudioFilterMode] = f.mode
+	c.memory[miaAudioFilterOffset+miaAudioFilterRoute] = f.route
 }
 
 // audioSeqStatusByte serves an indexed read of a sequencer field, computed

@@ -325,7 +325,7 @@ func renderLeftPeak(chip *emulated_mia) int16 {
 func TestEmulatedMiaAudioVolumeResetDefaults(t *testing.T) {
 	chip := newEmulatedMiaTestCircuit().chip
 
-	assert.Equal(t, uint8(2), chip.memory[miaAudioHeaderOffset+miaAudioHeaderVersion], "layout version")
+	assert.Equal(t, uint8(miaAudioVersion), chip.memory[miaAudioHeaderOffset+miaAudioHeaderVersion], "layout version")
 	assert.Equal(t, miaAudioMasterVolumeDefault, chip.memory[miaAudioHeaderOffset+miaAudioHeaderVolume])
 	for v := 0; v < miaAudioVoiceCount; v++ {
 		base := miaAudioVoiceOffset(v)

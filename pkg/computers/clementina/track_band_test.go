@@ -131,13 +131,13 @@ func TestBasicTrackLoopMarker(t *testing.T) {
 func TestBasicTrackWaveToken(t *testing.T) {
 	computer, step := bootClementinaToPrompt(t)
 
-	typeLine(computer, step, `10 TRACK 2,"W2 C"`)
+	typeLine(computer, step, `10 TRACK 2,"W32 C"`)
 	typeLine(computer, step, "20 GOTO 20")
 	typeLine(computer, step, "RUN")
 	editorTickN(computer, step, 2_000_000)
 
 	require_eq(t, 0x03, peekSeq(computer, 2, 0), "opcode SET_WAVE")
-	require_eq(t, 0x02, peekSeq(computer, 2, 1), "waveform value (saw)")
+	require_eq(t, 0x20, peekSeq(computer, 2, 1), "waveform value (saw)")
 	require_eq(t, 0x01, peekSeq(computer, 2, 2), "opcode NOTE follows immediately (zero duration)")
 }
 
