@@ -110,6 +110,32 @@ func TestBasicSoundFilter(t *testing.T) {
 	require_eq(t, 9, peekAudio(computer, 0x54), "ROUTE = voices 0 and 3")
 }
 
+// TestBasicSoundMod verifies MOD writes a voice's MOD_SOURCE, its SYNC and RING
+// in CONTROL, and its bit in the filter's ROUTE. CONTROL keeps only the gate,
+// and a left-out source is the voice before, even over one set earlier.
+func TestBasicSoundMod(t *testing.T) {
+	computer, step := bootClementinaToPrompt(t)
+
+	typeLine(computer, step, "10 FILTER 1000,0,1,8")
+	typeLine(computer, step, "20 NOTE 1,48 : MOD 1,12,3")
+	typeLine(computer, step, "30 MOD 2,0,3 : MOD 2,20")
+	typeLine(computer, step, "40 MOD 3,0,0")
+	typeLine(computer, step, "50 MOD 0,8")
+	typeLine(computer, step, "60 GOTO 60")
+	typeLine(computer, step, "RUN")
+	editorTickN(computer, step, 2_000_000)
+
+	require_eq(t, 3, peekAudio(computer, voiceField(1, 0x0C)), "v1 MOD_SOURCE")
+	require_eq(t, 0x0D, peekAudio(computer, voiceField(1, 7)), "v1 CONTROL = GATE|SYNC|RING, no RESET_PHASE")
+	require_eq(t, 1, peekAudio(computer, voiceField(2, 0x0C)), "v2 MOD_SOURCE left out: voice 1")
+	require_eq(t, 0x04, peekAudio(computer, voiceField(2, 7)), "v2 CONTROL = SYNC")
+	require_eq(t, 0, peekAudio(computer, voiceField(3, 0x0C)), "v3 MOD_SOURCE")
+	require_eq(t, 0x00, peekAudio(computer, voiceField(3, 7)), "v3 CONTROL")
+	require_eq(t, 3, peekAudio(computer, voiceField(0, 0x0C)), "v0 MOD_SOURCE left out: voice 3")
+	require_eq(t, 0x08, peekAudio(computer, voiceField(0, 7)), "v0 CONTROL = RING")
+	require_eq(t, 4, peekAudio(computer, 0x54), "ROUTE: voice 2 added, voice 3 taken out")
+}
+
 func TestBasicSoundClearResetsBlock(t *testing.T) {
 	computer, step := bootClementinaToPrompt(t)
 
@@ -175,6 +201,10 @@ func TestBasicSoundIllegalQuantityRecovers(t *testing.T) {
 		"FILTER 1000,256,1,1", // resonance above 255
 		"FILTER 1000,0,8,1",   // mode above 7
 		"FILTER 1000,0,1,16",  // voices above 15
+		"MOD 4,0",             // voice 4 > 3
+		"MOD 0,1",             // flag bit 0
+		"MOD 0,32",            // flag bit 5
+		"MOD 0,4,4",           // source 4 > 3
 	}
 	for _, line := range cases {
 		line := line
