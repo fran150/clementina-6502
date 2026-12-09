@@ -44,6 +44,11 @@ const (
 	AddressModeIRQ
 	AddressModeNMI
 	AddressModeReset
+
+	// The W65C02S's unused opcodes that no other mode times: a one-byte NOP of
+	// one cycle and a three-byte NOP of eight
+	AddressModeNop1
+	AddressModeNop8
 )
 
 // ----------------------------------------------------------------------
@@ -132,7 +137,7 @@ func (data *AddressModeData) MemSize() uint8 {
 // AddressModeSet contains the complete set of address modes supported by the processor.
 // It provides lookup capabilities to find address mode data by name.
 type AddressModeSet struct {
-	nameIndex [40]*AddressModeData
+	nameIndex [42]*AddressModeData
 }
 
 // GetByName retrieves address mode data for a specific mode by its name.
@@ -144,7 +149,7 @@ func (addressModeSet *AddressModeSet) GetByName(name components.AddressMode) *Ad
 // This includes standard 6502 modes, RMW variants, and special modes for interrupts and stack operations.
 func newAddressModesSet() *AddressModeSet {
 	addressModeSet := AddressModeSet{
-		nameIndex: [40]*AddressModeData{},
+		nameIndex: [42]*AddressModeData{},
 	}
 
 	data := []AddressModeData{
@@ -195,6 +200,11 @@ func newAddressModesSet() *AddressModeSet {
 		// See discussions about BBR and BBS correct timing here:
 		// https://www.reddit.com/r/beneater/comments/1cac3ly/clarification_of_65c02_instruction_execution_times/
 		{AddressModeRelativeExtended, "zp, r", "$%02x, $%02X", addressModeRelativeExtendedActions, 3},
+
+		// Unused opcodes, per WDC's W65C02S data sheet. The others are timed by
+		// the immediate, zero page, zero page X and absolute modes.
+		{AddressModeNop1, "i", "", addressModeNop1Actions, 1},
+		{AddressModeNop8, "a", "$%04X", addressModeNop8Actions, 3},
 	}
 
 	for i := range data {

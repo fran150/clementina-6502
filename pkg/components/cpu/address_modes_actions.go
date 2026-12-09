@@ -469,6 +469,28 @@ var addressModeImplicitOrAccumulatorActions []cycleActions = []cycleActions{
 	},
 }
 
+// The opcode fetch is the whole instruction.
+var addressModeNop1Actions []cycleActions = []cycleActions{}
+
+// $5C: reads its two operand bytes, then the address they make for five cycles.
+var addressModeNop8Actions []cycleActions = []cycleActions{
+	{
+		cycle:     readFromProgramCounter(true),
+		postCycle: intoInstructionRegisterLSB(),
+		signaling: defaultSignaling,
+	},
+	{
+		cycle:     readFromProgramCounter(true),
+		postCycle: intoInstructionRegisterMSB(false),
+		signaling: defaultSignaling,
+	},
+	{cycle: readFromInstructionRegister(), postCycle: doNothing(), signaling: defaultSignaling},
+	{cycle: readFromInstructionRegister(), postCycle: doNothing(), signaling: defaultSignaling},
+	{cycle: readFromInstructionRegister(), postCycle: doNothing(), signaling: defaultSignaling},
+	{cycle: readFromInstructionRegister(), postCycle: doNothing(), signaling: defaultSignaling},
+	{cycle: readFromInstructionRegister(), postCycle: intoDataRegister(true), signaling: defaultSignaling},
+}
+
 var addressModeImmediateActions []cycleActions = []cycleActions{
 	{
 		cycle:     readFromProgramCounter(true),

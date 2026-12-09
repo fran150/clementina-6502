@@ -40,8 +40,8 @@ type CpuInstructionSet struct {
 	opCodeIndex [0x100]*CpuInstructionData // Array indexed by opcode value
 }
 
-// GetByOpCode retrieves instruction data for a specific opcode.
-// This emulation treats invalid opcodes as NOP (No Operation).
+// GetByOpCode retrieves instruction data for a specific opcode. Every opcode
+// has an entry; the unused ones are the W65C02S's NOPs.
 func (instruction *CpuInstructionSet) GetByOpCode(opCode components.OpCode) *CpuInstructionData {
 	value := instruction.opCodeIndex[opCode]
 	if value != nil {
@@ -282,6 +282,53 @@ func NewInstructionSet() *CpuInstructionSet {
 		{0xFD, SBC, actionSBC, AddressModeAbsoluteX},
 		{0xFE, INC, actionINC, AddressModeAbsoluteXRMW},
 		{0xFF, BBS7, actionBBS, AddressModeRelativeExtended},
+
+		// The W65C02S has no illegal opcodes: the 44 unused ones are NOPs that
+		// skip 0, 1 or 2 operand bytes, timed as WDC's data sheet gives them.
+		{0x02, NOP, actionNOP, AddressModeImmediate},
+		{0x03, NOP, actionNOP, AddressModeNop1},
+		{0x0B, NOP, actionNOP, AddressModeNop1},
+		{0x13, NOP, actionNOP, AddressModeNop1},
+		{0x1B, NOP, actionNOP, AddressModeNop1},
+		{0x22, NOP, actionNOP, AddressModeImmediate},
+		{0x23, NOP, actionNOP, AddressModeNop1},
+		{0x2B, NOP, actionNOP, AddressModeNop1},
+		{0x33, NOP, actionNOP, AddressModeNop1},
+		{0x3B, NOP, actionNOP, AddressModeNop1},
+		{0x42, NOP, actionNOP, AddressModeImmediate},
+		{0x43, NOP, actionNOP, AddressModeNop1},
+		{0x44, NOP, actionNOP, AddressModeZeroPage},
+		{0x4B, NOP, actionNOP, AddressModeNop1},
+		{0x53, NOP, actionNOP, AddressModeNop1},
+		{0x54, NOP, actionNOP, AddressModeZeroPageX},
+		{0x5B, NOP, actionNOP, AddressModeNop1},
+		{0x5C, NOP, actionNOP, AddressModeNop8},
+		{0x62, NOP, actionNOP, AddressModeImmediate},
+		{0x63, NOP, actionNOP, AddressModeNop1},
+		{0x6B, NOP, actionNOP, AddressModeNop1},
+		{0x73, NOP, actionNOP, AddressModeNop1},
+		{0x7B, NOP, actionNOP, AddressModeNop1},
+		{0x82, NOP, actionNOP, AddressModeImmediate},
+		{0x83, NOP, actionNOP, AddressModeNop1},
+		{0x8B, NOP, actionNOP, AddressModeNop1},
+		{0x93, NOP, actionNOP, AddressModeNop1},
+		{0x9B, NOP, actionNOP, AddressModeNop1},
+		{0xA3, NOP, actionNOP, AddressModeNop1},
+		{0xAB, NOP, actionNOP, AddressModeNop1},
+		{0xB3, NOP, actionNOP, AddressModeNop1},
+		{0xBB, NOP, actionNOP, AddressModeNop1},
+		{0xC2, NOP, actionNOP, AddressModeImmediate},
+		{0xC3, NOP, actionNOP, AddressModeNop1},
+		{0xD3, NOP, actionNOP, AddressModeNop1},
+		{0xD4, NOP, actionNOP, AddressModeZeroPageX},
+		{0xDC, NOP, actionNOP, AddressModeAbsolute},
+		{0xE2, NOP, actionNOP, AddressModeImmediate},
+		{0xE3, NOP, actionNOP, AddressModeNop1},
+		{0xEB, NOP, actionNOP, AddressModeNop1},
+		{0xF3, NOP, actionNOP, AddressModeNop1},
+		{0xF4, NOP, actionNOP, AddressModeZeroPageX},
+		{0xFB, NOP, actionNOP, AddressModeNop1},
+		{0xFC, NOP, actionNOP, AddressModeAbsolute},
 	}
 
 	instructionSet := CpuInstructionSet{
