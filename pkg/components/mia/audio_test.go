@@ -112,6 +112,30 @@ func TestEmulatedMiaAudioLiveWriteThroughBus(t *testing.T) {
 	assert.Equal(t, miaAudioControlGate, voice.control)
 }
 
+// TestEmulatedMiaAudioBlockCopyReachesSound checks a voice record copied into
+// the audio block with MIA_CMD_COPY_INDEXES reaches the running sound, as the
+// same bytes written through the bus do.
+func TestEmulatedMiaAudioBlockCopyReachesSound(t *testing.T) {
+	circuit := silentAudioCircuit(t)
+	chip := circuit.chip
+
+	circuit.write(miaRegCmdTrigger, 0x60)
+	require.True(t, chip.audioIsActive())
+
+	src := uint32(0x20000)
+	copy(chip.memory[src:], []uint8{0x80, 0x3E, 0x80, 0x00, 0xF0, miaAudioWaveSaw, 0x00, miaAudioControlGate})
+	require.True(t, chip.dmaTransfer(src, miaAudioVoiceOffset(0), 8))
+
+	chip.DebugAudioFlush()
+	chip.audio.mu.Lock()
+	voice := chip.audio.voices[0]
+	chip.audio.mu.Unlock()
+
+	assert.Equal(t, uint16(0x3E80), voice.freqQ4)
+	assert.Equal(t, miaAudioWaveSaw, voice.waveform)
+	assert.Equal(t, miaADSRAttack, voice.adsr, "the copied gate starts the attack")
+}
+
 // TestEmulatedMiaAudioReAttackOnGateReassert verifies the write burst BASIC's
 // PLAY uses per note (CONTROL=0, then FREQ, then CONTROL=GATE|RESET_PHASE)
 // re-triggers the envelope from attack/vol=0 even when the voice was already

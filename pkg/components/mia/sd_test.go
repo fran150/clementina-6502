@@ -158,6 +158,42 @@ func TestEmulatedMiaFSLoadToMiaRAM(t *testing.T) {
 	assert.Equal(t, payload, chip.memory[dest:dest+uint32(len(payload))])
 }
 
+// TestEmulatedMiaFSTransferPastRAM checks a load or save whose address lies past
+// MIA RAM fails with FS_INVALID_REQUEST and touches nothing, instead of
+// wrapping onto the video registers at $00000.
+func TestEmulatedMiaFSTransferPastRAM(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "DEMO.BIN"), []byte("ABCD"), 0o644))
+
+	circuit := newSDTestCircuit(t, dir)
+	chip := circuit.chip
+	circuit.write(miaRegCmdTrigger, miaCmdFSMount)
+	require.True(t, chip.sd.mounted)
+
+	setAddr := func(addr uint32) {
+		chip.memory[miaSDControlOffset+miaSDControlDestAddrL] = uint8(addr)
+		chip.memory[miaSDControlOffset+miaSDControlDestAddrL+1] = uint8(addr >> 8)
+		chip.memory[miaSDControlOffset+miaSDControlDestAddrL+2] = uint8(addr >> 16)
+	}
+	before := append([]uint8(nil), chip.memory[0:16]...)
+
+	sdWritePath(chip, "/DEMO.BIN")
+	chip.sdWriteU16(miaSDControlOffset+miaSDControlRequestLenL, 0)
+	setAddr(miaRAMSize)
+	circuit.write(miaRegCmdTrigger, miaCmdFSLoadToMiaRAM)
+	assert.Equal(t, miaErrorFSInvalidRequest, sdControlByte(chip, miaSDControlLastError), "load")
+	assert.Equal(t, before, chip.memory[0:16], "the load wrote over $00000")
+
+	sdWritePath(chip, "/OUT.BIN")
+	setAddr(0x50000)
+	chip.sdWriteU32(miaSDControlOffset+miaSDControlTransferLen0, 4)
+	chip.memory[miaSDControlOffset+miaSDControlOpenMode] = miaFSOpenWriteCreate
+	circuit.write(miaRegCmdTrigger, miaCmdFSSaveFromMiaRAM)
+	assert.Equal(t, miaErrorFSInvalidRequest, sdControlByte(chip, miaSDControlLastError), "save")
+	_, err := os.Stat(filepath.Join(dir, "OUT.BIN"))
+	assert.True(t, os.IsNotExist(err), "the save created a file")
+}
+
 // TestEmulatedMiaFSOpenReadStreamClose exercises open/read/close and streams the
 // transfer buffer back through index $E4 as a 6502 program would.
 func TestEmulatedMiaFSOpenReadStreamClose(t *testing.T) {

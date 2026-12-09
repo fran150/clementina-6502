@@ -22,7 +22,7 @@ func TestEmulatedMiaConsoleStatusHelpAndSpeed(t *testing.T) {
 	waitForMiaConsoleOutput(t, mock, "MIA ready. Type 'help' for commands.\n> ")
 	sendMiaConsoleInput(mock, "help\n")
 	waitForMiaConsoleOutput(t, mock, "Commands:\n")
-	waitForMiaConsoleOutput(t, mock, "monitor    Enter 65C02 machine language monitor\n")
+	waitForMiaConsoleOutput(t, mock, "monitor    Monitor MIA RAM: hex, ASCII, 65C02 code\n")
 
 	sendMiaConsoleInput(mock, "speed 42\n")
 	waitForMiaConsoleOutput(t, mock, "PHI2 speed requested: 42 Hz")

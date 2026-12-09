@@ -300,8 +300,10 @@ func (c *emulated_mia) sdControlRequestLen() uint16 {
 	return c.sdReadU16(miaSDControlOffset + miaSDControlRequestLenL)
 }
 
+// sdControlDestAddr is the whole 24-bit address: the jobs reject one past MIA
+// RAM rather than wrapping it onto the video registers at $00000.
 func (c *emulated_mia) sdControlDestAddr() uint32 {
-	return c.sdReadU24(miaSDControlOffset+miaSDControlDestAddrL) & miaRAMMask
+	return c.sdReadU24(miaSDControlOffset + miaSDControlDestAddrL)
 }
 
 func (c *emulated_mia) sdControlFilePos() uint32 {
@@ -639,8 +641,15 @@ func (c *emulated_mia) sdService(command uint8) {
 			errorCode = miaErrorFSMountFailed
 			break
 		}
+		dest := c.sdControlDestAddr()
+		if dest >= miaRAMSize {
+			ok = false
+			errorCode = miaErrorFSInvalidRequest
+			fr = frInvalidParameter
+			break
+		}
 		maxLen := uint32(c.sdControlRequestLen())
-		loaded, ok, fr = c.sdLoadToRAM(c.sdControlDestAddr(), maxLen)
+		loaded, ok, fr = c.sdLoadToRAM(dest, maxLen)
 		errorCode = miaErrorFSReadFailed
 		c.sdWriteU16(miaSDControlOffset+miaSDControlResultLenL, uint16(loaded))
 		c.sdWriteU32(miaSDControlOffset+miaSDControlFilePos0, loaded)
@@ -1190,6 +1199,7 @@ func (c *emulated_mia) sdLoadToRAM(dest, maxLen uint32) (uint32, bool, uint8) {
 		if n > 0 {
 			copy(c.memory[dest:dest+uint32(n)], temp[:n])
 			c.videoMarkDirtyRange(dest, uint32(n))
+			c.audioRAMChanged(dest, uint32(n))
 			dest += uint32(n)
 			total += uint32(n)
 		}
@@ -1255,6 +1265,7 @@ func (c *emulated_mia) sdLoadPart(dest, rowLen, offset, rows, fileStride, ramStr
 		n, err := io.ReadFull(file, c.memory[at:at+rowLen])
 		if n > 0 {
 			c.videoMarkDirtyRange(at, uint32(n))
+			c.audioRAMChanged(at, uint32(n))
 			total += uint32(n)
 		}
 		if err == io.EOF || err == io.ErrUnexpectedEOF {

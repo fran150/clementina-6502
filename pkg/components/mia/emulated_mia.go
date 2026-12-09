@@ -191,6 +191,7 @@ func (c *emulated_mia) Tick(context *common.StepContext) {
 
 	c.speedService()
 	c.inputService()
+	c.audioCatchUp()
 	c.audioSeqService()
 
 	if !c.miaCS.Enabled() {

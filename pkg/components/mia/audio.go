@@ -43,8 +43,11 @@ import (
 // (an earlier CPU-cycle-derived stamp drifted against oto's real-time rate, and
 // the catch-up path then burst the backlog and dropped short notes). A callback
 // that stalls and then catches up therefore spreads the backlog across the
-// samples it renders instead of collapsing it into one burst. a.mu guards all
-// of this - the queue, the engine, and Read's render loop.
+// samples it renders instead of collapsing it into one burst. The CPU side
+// also renders up to wall-clock every miaAudioCatchupTicks bus cycles
+// (audioCatchUp) and leaves the frames for Read, so the sequencer, which steps
+// as samples render, keeps wall-clock time however rarely the device asks.
+// a.mu guards all of this - the queue, the engine, and the render loop.
 
 const (
 	miaAudioSampleRate     = 48000
@@ -162,6 +165,10 @@ const (
 	// (capToWallClock false) still renders exactly what it is asked.
 	miaAudioLeadSamples   = miaAudioSampleRate * 40 / 1000  // 40 ms rendered ahead of wall-clock
 	miaAudioMaxLagSamples = miaAudioSampleRate * 333 / 1000 // >~300 ms behind wall-clock: snap the cursor forward
+
+	// Bus cycles between audioCatchUp's renders up to wall-clock: about half a
+	// millisecond at 1 MHz.
+	miaAudioCatchupTicks = 512
 )
 
 // miaAudioVoiceOffset returns the RAM offset of a voice's 8-byte register record.
@@ -319,6 +326,13 @@ type miaAudioState struct {
 	player       miaAudioPlayer
 	hostDisabled bool
 	outputErr    error
+
+	// Frames audioCatchUp rendered before the device asked for them, 4 bytes
+	// each from aheadStart on; Read hands them out before it renders more.
+	ahead      []byte
+	aheadStart int
+	// Bus cycles since audioCatchUp last rendered. Only Tick touches it, under c.mu.
+	catchupTick int
 }
 
 // miaAudioPlayer is the host audio output: an oto player where host audio is
@@ -633,6 +647,26 @@ func (a *miaAudioState) wallSampleLocked() uint64 {
 	return uint64(time.Since(a.audioEpoch).Seconds() * float64(miaAudioSampleRate))
 }
 
+// renderFrameLocked advances the render cursor one frame, applying the writes
+// due by then, and mixes it (silence while the engine is stopped). Read and
+// audioCatchUp both render through it, so they share one timeline. Caller
+// holds a.mu.
+func (a *miaAudioState) renderFrameLocked() (int16, int16) {
+	a.renderedSamples++
+	a.audioApplyDueLocked(a.renderedSamples)
+	if !a.active {
+		return 0, 0
+	}
+	return a.renderSampleLocked()
+}
+
+// dropAheadLocked forgets the frames rendered ahead of the device. Caller
+// holds a.mu.
+func (a *miaAudioState) dropAheadLocked() {
+	a.ahead = a.ahead[:0]
+	a.aheadStart = 0
+}
+
 // audioApplyDueLocked applies every queued write whose due sample has been
 // reached. Caller holds a.mu.
 func (a *miaAudioState) audioApplyDueLocked(upto uint64) {
@@ -839,6 +873,7 @@ func (c *emulated_mia) audioResetRuntimeState() {
 
 	a.qHead = 0
 	a.qTail = 0
+	a.dropAheadLocked()
 	a.mu.Unlock()
 
 	c.audioConfigureIndexes()
@@ -855,6 +890,7 @@ func (c *emulated_mia) audioEnable() {
 	a.qTail = 0
 	a.audioEpoch = time.Now()
 	a.renderedSamples = 0
+	a.dropAheadLocked()
 	a.subSample = 0
 	c.audioSyncFromMemory()
 	a.active = true
@@ -905,6 +941,7 @@ func (c *emulated_mia) audioReclock() {
 	a.audioApplyDueLocked(^uint64(0)) // flush pending writes (their old timing is moot)
 	a.audioEpoch = time.Now()
 	a.renderedSamples = 0
+	a.dropAheadLocked()
 	a.mu.Unlock()
 }
 
@@ -976,6 +1013,17 @@ func (c *emulated_mia) audioCore1OnWrite(offset uint32, value uint8) {
 	a.mu.Unlock()
 }
 
+// audioRAMChanged mirrors mia_audio_ram_changed: bytes of the audio block that
+// a block copy or a file load changed reach the running sound as if the 6502
+// had written each one. Caller holds c.mu.
+func (c *emulated_mia) audioRAMChanged(offset, length uint32) {
+	lo := max(offset, miaAudioStateOffset)
+	hi := min(offset+length, miaAudioStateOffset+miaAudioStateSize)
+	for addr := lo; addr < hi; addr++ {
+		c.audioCore1OnWrite(addr, c.memory[addr])
+	}
+}
+
 // audioConfigureIndexes installs the fixed $E6-$EB and $BF audio indexes,
 // mirroring audio_configure_indexes.
 func (c *emulated_mia) audioConfigureIndexes() {
@@ -1038,6 +1086,15 @@ func (r *miaAudioReader) Read(buf []byte) (int, error) {
 	r.chip.mu.Lock()
 	defer r.chip.mu.Unlock()
 	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	// Frames audioCatchUp already rendered come first.
+	done := copy(buf[:frames*4], a.ahead[a.aheadStart:]) / 4
+	a.aheadStart += done * 4
+	if a.aheadStart == len(a.ahead) {
+		a.dropAheadLocked()
+	}
+	rest := frames - done
 
 	if r.capToWallClock {
 		target := a.wallSampleLocked() + uint64(miaAudioLeadSamples)
@@ -1053,32 +1110,73 @@ func (r *miaAudioReader) Read(buf []byte) (int, error) {
 		}
 
 		if a.renderedSamples >= target {
-			a.mu.Unlock()
-			return 0, nil
-		}
-		if avail := target - a.renderedSamples; avail < uint64(frames) {
-			frames = int(avail)
+			rest = 0
+		} else if avail := target - a.renderedSamples; avail < uint64(rest) {
+			rest = int(avail)
 		}
 	}
 
-	active := a.active
-	for f := 0; f < frames; f++ {
-		a.renderedSamples++
-		a.audioApplyDueLocked(a.renderedSamples)
-
-		var left, right int16
-		if active {
-			left, right = a.renderSampleLocked()
-		}
+	for f := done; f < done+rest; f++ {
+		left, right := a.renderFrameLocked()
 		off := f * 4
 		buf[off+0] = byte(uint16(left))
 		buf[off+1] = byte(uint16(left) >> 8)
 		buf[off+2] = byte(uint16(right))
 		buf[off+3] = byte(uint16(right) >> 8)
 	}
-	a.mu.Unlock()
 
-	return frames * 4, nil
+	return (done + rest) * 4, nil
+}
+
+// audioCatchUp renders the engine up to wall-clock from the CPU side, every
+// miaAudioCatchupTicks bus cycles. The sequencer - CUE, PLAYING, a track's
+// register writes and its end - then keeps wall-clock time however rarely the
+// host device asks for samples, and with no device at all; before, it moved
+// only when the device's buffer ran low, so CUE could read 0 for a few hundred
+// milliseconds after BAND. The frames wait in a.ahead for Read, so the output
+// stays one continuous timeline; without a player nothing would play them,
+// and they are dropped. A long stall (the emulator paused) skips to
+// wall-clock, as Read does. Tests that drive the engine themselves
+// (hostDisabled, or DebugSetAudioActive without an epoch) are left alone.
+// Caller holds c.mu.
+func (c *emulated_mia) audioCatchUp() {
+	a := &c.audio
+	if a.catchupTick++; a.catchupTick < miaAudioCatchupTicks {
+		return
+	}
+	a.catchupTick = 0
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.active || a.hostDisabled || a.audioEpoch.IsZero() {
+		return
+	}
+	target := a.wallSampleLocked()
+	if target <= a.renderedSamples {
+		return
+	}
+	if target > a.renderedSamples+uint64(miaAudioMaxLagSamples) {
+		a.audioApplyDueLocked(target)
+		a.renderedSamples = target
+		a.dropAheadLocked()
+		return
+	}
+	keep := a.player != nil
+	for a.renderedSamples < target {
+		left, right := a.renderFrameLocked()
+		if keep {
+			a.ahead = append(a.ahead, byte(uint16(left)), byte(uint16(left)>>8), byte(uint16(right)), byte(uint16(right)>>8))
+		}
+	}
+	// A device that stopped pulling would let the frames pile up: keep the
+	// newest, as many as the stall Read tolerates before it snaps.
+	if excess := len(a.ahead) - a.aheadStart - miaAudioMaxLagSamples*4; excess > 0 {
+		a.aheadStart += excess
+	}
+	if a.aheadStart > len(a.ahead)/2 {
+		a.ahead = append(a.ahead[:0], a.ahead[a.aheadStart:]...)
+		a.aheadStart = 0
+	}
 }
 
 // audioStartOutput lazily opens the shared oto context, creates this chip's

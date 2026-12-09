@@ -782,3 +782,88 @@ func TestEmulatedMiaAudioSeqStartWithoutTrackLeavesVoiceStopped(t *testing.T) {
 	assert.Zero(t, voice1.noteIndex)
 	assert.False(t, pending, "a voice that never started raises no sequence-done")
 }
+
+// catchUpChip is a chip whose engine runs on wall-clock time, as after SNDON,
+// with a track of ten 10 ms notes on voice 0 started - but with no host
+// output opened. Its audio epoch was ago.
+func catchUpChip(t *testing.T, ago time.Duration) *emulated_mia {
+	t.Helper()
+	chip := newEmulatedMiaTestCircuit().chip
+	chip.state = miaStateNormal
+	var track []byte
+	for i := 0; i < 10; i++ {
+		track = append(track, seqNoteEvent(uint16(0x1000+i), 240)...) // 240 ticks: 10 ms
+	}
+	writeSeqTrack(chip, 0, append(track, miaSeqOpEnd))
+	chip.audioSeqLoadTrack(0)
+	chip.audioSeqStart(1 << 0)
+	chip.audio.mu.Lock()
+	chip.audio.active = true
+	chip.audio.audioEpoch = time.Now().Add(-ago)
+	chip.audio.mu.Unlock()
+	return chip
+}
+
+// catchUp runs audioCatchUp on its next turn, as Tick would.
+func catchUp(chip *emulated_mia) {
+	chip.mu.Lock()
+	defer chip.mu.Unlock()
+	chip.audio.catchupTick = miaAudioCatchupTicks - 1
+	chip.audioCatchUp()
+}
+
+type silentPlayer struct{}
+
+func (silentPlayer) Play()        {}
+func (silentPlayer) Pause()       {}
+func (silentPlayer) Close() error { return nil }
+
+// TestEmulatedMiaAudioCatchUpKeepsTheSequencerOnWallClock verifies the
+// sequencer keeps wall-clock time without a host device pulling samples:
+// it once moved only when the device asked for more, so CUE read 0 for a few
+// hundred milliseconds after BAND, and never moved without a device.
+func TestEmulatedMiaAudioCatchUpKeepsTheSequencerOnWallClock(t *testing.T) {
+	chip := catchUpChip(t, 55*time.Millisecond)
+	catchUp(chip)
+	assert.Equal(t, uint16(6), chip.audio.seq[0].noteIndex, "notes 1-6 start at 0, 10, ... 50 ms")
+	assert.Empty(t, chip.audio.ahead, "no player: nothing keeps the frames")
+
+	// Between turns it does nothing.
+	chip.mu.Lock()
+	chip.audioCatchUp()
+	chip.mu.Unlock()
+	assert.Equal(t, 1, chip.audio.catchupTick)
+}
+
+// TestEmulatedMiaAudioCatchUpFramesPlayFirst verifies the frames audioCatchUp
+// renders wait for the device and come out first, so the output stays one
+// timeline: Read renders nothing new until they are gone.
+func TestEmulatedMiaAudioCatchUpFramesPlayFirst(t *testing.T) {
+	chip := catchUpChip(t, 10*time.Millisecond)
+	chip.audio.player = silentPlayer{}
+	catchUp(chip)
+	rendered := chip.audio.renderedSamples
+	require.GreaterOrEqual(t, rendered, uint64(480))
+	ahead := append([]byte(nil), chip.audio.ahead...)
+	require.Len(t, ahead, int(rendered)*4)
+
+	pcm := chip.DebugAudioReadPCM(int(rendered))
+	assert.Equal(t, rendered, chip.audio.renderedSamples, "the frames came from audioCatchUp")
+	for i, sample := range pcm {
+		assert.Equal(t, int16(uint16(ahead[i*2])|uint16(ahead[i*2+1])<<8), sample)
+	}
+	assert.Empty(t, chip.audio.ahead[chip.audio.aheadStart:])
+
+	chip.DebugAudioReadPCM(2)
+	assert.Equal(t, rendered+2, chip.audio.renderedSamples, "then Read renders on")
+}
+
+// TestEmulatedMiaAudioCatchUpSkipsALongStall verifies that after a stall
+// longer than Read tolerates (the emulator paused), audioCatchUp skips to
+// wall-clock instead of playing the gap, as Read does.
+func TestEmulatedMiaAudioCatchUpSkipsALongStall(t *testing.T) {
+	chip := catchUpChip(t, 2*time.Second)
+	catchUp(chip)
+	assert.Equal(t, uint16(0), chip.audio.seq[0].noteIndex)
+	assert.GreaterOrEqual(t, chip.audio.renderedSamples, uint64(2*miaAudioSampleRate))
+}

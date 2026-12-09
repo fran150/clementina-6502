@@ -289,7 +289,7 @@ func (c *emulated_mia) consoleHelp() string {
 	out.WriteString("  exec       exec [status|pause|resume]\n")
 	out.WriteString("  dump       dump regs|idx [id]|ram ADDR LEN [FILE]|all [FILE]\n")
 	out.WriteString("  trace      trace [clear]  - bus event trace (always on in the emulator)\n")
-	out.WriteString("  monitor    Enter 65C02 machine language monitor\n")
+	out.WriteString("  monitor    Monitor MIA RAM: hex, ASCII, 65C02 code\n")
 	out.WriteString("  quit       Reboot to BOOTSEL\n")
 	out.WriteString("  help       Show this help\n")
 	return out.String()

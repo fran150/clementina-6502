@@ -227,6 +227,7 @@ func (c *emulated_mia) dmaRect(srcOffset, dstOffset, length, rows, srcStride, ds
 		s, d := srcOffset+r*srcStride, dstOffset+r*dstStride
 		copy(c.memory[d:d+length], c.memory[s:s+length])
 		c.videoMarkDirtyRange(d, length)
+		c.audioRAMChanged(d, length)
 	}
 	c.statusClear(miaStatusDMARunning)
 	c.irqSetFlag(miaIRQCommand)
