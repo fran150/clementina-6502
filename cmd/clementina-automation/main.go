@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/fran150/clementina-6502/assets"
 	"github.com/fran150/clementina-6502/internal/buildinfo"
 	"github.com/fran150/clementina-6502/pkg/computers/clementina"
 )
@@ -19,7 +20,7 @@ func main() {
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *showVersion {
-		fmt.Println(buildinfo.String("clementina-automation"))
+		fmt.Println(buildinfo.String("clementina-automation") + ", ROM " + assets.KernelVersion())
 		return
 	}
 	if *port > 65535 {

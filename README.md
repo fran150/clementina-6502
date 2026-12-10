@@ -362,7 +362,8 @@ tools [installed](#installing) and a clone of this repository.
    make dev-install
    ```
 
-   It prints the `--version` of each one, which shows `dev` and the commit.
+   It prints the `--version` of each one, which shows `dev`, the commit and
+   the version of the ROM the build embeds (`ROM 0.1.0`).
 
 2. Switch to the dev builds:
 

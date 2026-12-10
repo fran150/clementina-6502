@@ -1,6 +1,7 @@
 package clementina
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -249,4 +250,13 @@ func waitForClementinaMiaConsoleOutput(t *testing.T, mock *testutils.SerialPortM
 	require.Eventually(t, func() bool {
 		return strings.Contains(string(mock.PortTxBuffer.GetValues()), value)
 	}, time.Second, 10*time.Millisecond)
+}
+
+// TestClementinaKernelVersion boots to READY and reads KERN_VERSION ($044E),
+// the ROM version the emulator's --version line reports.
+func TestClementinaKernelVersion(t *testing.T) {
+	computer, _ := bootClementinaToPrompt(t)
+	got := fmt.Sprintf("%d.%d.%d", peek(computer, 0x044E), peek(computer, 0x044F), peek(computer, 0x0450))
+	require.Equal(t, assets.KernelVersion(), got)
+	require.NotEqual(t, "0.0.0", got, "the ROM has no version record")
 }

@@ -17,6 +17,19 @@ import (
 //go:embed computer/mia/kernel.bin
 var MiaKernel []byte
 
+// kernelVersionOffset is KERN_VERSION ($044E) in the image: the ROM's version
+// as three bytes, major, minor and patch (clementina-rom src/kernel/kernel.inc).
+const kernelVersionOffset = 0x4E
+
+// KernelVersion returns the version of the embedded ROM, such as "0.1.0".
+func KernelVersion() string {
+	if len(MiaKernel) < kernelVersionOffset+3 {
+		return "unknown"
+	}
+	v := MiaKernel[kernelVersionOffset:]
+	return fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2])
+}
+
 // miaCharsetsFS holds the selectable MIA character sets, already in MIA pixel
 // order so they copy straight into MIA RAM. videoLoadDefaultFont accepts two
 // layouts (see there):
