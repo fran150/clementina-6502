@@ -14,10 +14,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
+      # setup-go v6 doesn't download newer toolchains, and godoc@latest needs
+      # a newer Go than go.mod's.
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.22'
+          go-version: stable
 
       - name: Check for undocumented exported symbols
         run: make check-docs
