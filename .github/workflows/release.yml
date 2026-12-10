@@ -31,8 +31,8 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
       - name: Install ALSA headers
@@ -76,7 +76,7 @@ jobs:
           else
             tar -czf "$PACKAGE_NAME.tar.gz" "$PACKAGE_NAME"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: package-${{ matrix.target }}
           path: |
@@ -91,12 +91,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: package-*
           path: dist
           merge-multiple: true
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           path: src
           sparse-checkout: assets/computer/mia/kernel.bin
